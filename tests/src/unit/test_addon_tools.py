@@ -6,6 +6,7 @@ import asyncio
 import importlib.util
 import json
 import sys
+import types
 from enum import Enum
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -127,6 +128,123 @@ def _text_frame(payload: dict[str, Any] | str) -> SimpleNamespace:
 
 def _ws_frame(frame_type: Any) -> SimpleNamespace:
     return SimpleNamespace(type=frame_type, data="")
+
+
+def _install_hassio_modules(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    legacy_key: str | None = None,
+    client: Any = None,
+    modern_error: type[Exception] = RuntimeError,
+) -> None:
+    """Install minimal hassio modules for Supervisor lookup tests."""
+    hassio = types.ModuleType("homeassistant.components.hassio")
+    hassio.__path__ = []  # type: ignore[attr-defined]
+    const = types.ModuleType("homeassistant.components.hassio.const")
+    if legacy_key is not None:
+        const.DATA_COMPONENT = legacy_key
+    handler = types.ModuleType("homeassistant.components.hassio.handler")
+    handler.HassioAPIError = modern_error
+    handler.get_supervisor_passthrough_client = lambda _hass: client
+    homeassistant = sys.modules.get("homeassistant") or types.ModuleType("homeassistant")
+    components = sys.modules.get("homeassistant.components") or types.ModuleType(
+        "homeassistant.components"
+    )
+    homeassistant.__path__ = getattr(homeassistant, "__path__", [])  # type: ignore[attr-defined]
+    components.__path__ = getattr(components, "__path__", [])  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "homeassistant", homeassistant)
+    monkeypatch.setitem(sys.modules, "homeassistant.components", components)
+    monkeypatch.setitem(sys.modules, "homeassistant.components.hassio", hassio)
+    monkeypatch.setitem(sys.modules, "homeassistant.components.hassio.const", const)
+    monkeypatch.setitem(sys.modules, "homeassistant.components.hassio.handler", handler)
+
+
+def test_supervisor_api_call_uses_modern_passthrough_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Core 2026.12 obtains its passthrough client from the handler."""
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class Supervisor:
+        async def send_command(self, endpoint: str, **kwargs: Any) -> dict[str, Any]:
+            calls.append((endpoint, kwargs))
+            return {"result": "ok", "data": {"addons": []}}
+
+    supervisor = Supervisor()
+    _install_hassio_modules(monkeypatch, client=supervisor)
+
+    result = _run(addon_tools._supervisor_api_call(_hass(), "/addons"))
+
+    assert result == {"success": True, "result": {"addons": []}}
+    assert calls == [
+        (
+            "/addons",
+            {
+                "method": "get",
+                "payload": None,
+                "timeout": 30,
+                "source": "esphome_mcp.addon_tool",
+            },
+        )
+    ]
+
+
+def test_supervisor_api_call_keeps_legacy_data_component_lookup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Older supported Core releases still provide DATA_COMPONENT."""
+    supervisor = SimpleNamespace(
+        send_command=AsyncMock(return_value={"result": "ok", "data": {"addons": []}})
+    )
+    _install_hassio_modules(monkeypatch, legacy_key="hassio", client=None)
+    hass = _hass()
+    hass.data = {"hassio": supervisor}
+
+    result = _run(addon_tools._supervisor_api_call(hass, "/addons"))
+
+    assert result == {"success": True, "result": {"addons": []}}
+    supervisor.send_command.assert_awaited_once()
+
+
+def test_supervisor_api_call_reports_missing_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing hassio client retains the existing unavailable payload."""
+    _install_hassio_modules(monkeypatch, client=None)
+
+    result = _run(addon_tools._supervisor_api_call(_hass(), "/addons"))
+
+    assert result == {
+        "success": False,
+        "error_code": "supervisor_unavailable",
+        "error": "Supervisor is not loaded. This tool requires Home Assistant OS or Supervised.",
+    }
+
+
+def test_supervisor_api_call_preserves_api_error_handling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Supervisor API exceptions remain structured tool errors."""
+
+    class TestHassioAPIError(Exception):
+        pass
+
+    class Supervisor:
+        async def send_command(self, *_args: Any, **_kwargs: Any) -> None:
+            raise TestHassioAPIError("denied")
+
+    _install_hassio_modules(
+        monkeypatch,
+        client=Supervisor(),
+        modern_error=TestHassioAPIError,
+    )
+
+    result = _run(addon_tools._supervisor_api_call(_hass(), "/addons"))
+
+    assert result == {
+        "success": False,
+        "error_code": "supervisor_api_failed",
+        "error": "Supervisor API call failed: /addons",
+        "details": "denied",
+    }
 
 
 class _FakeWebSocket:

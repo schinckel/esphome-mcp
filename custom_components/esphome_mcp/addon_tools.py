@@ -75,7 +75,6 @@ async def _supervisor_api_call(
     before FastMCP receives the request.
     """
     try:
-        from homeassistant.components.hassio.const import DATA_COMPONENT
         from homeassistant.components.hassio.handler import HassioAPIError
     except ImportError:
         return _error(
@@ -83,7 +82,33 @@ async def _supervisor_api_call(
             code="supervisor_unavailable",
         )
 
-    supervisor = hass.data.get(DATA_COMPONENT)
+    # Core 2026.12 removed DATA_COMPONENT and constructs this passthrough
+    # client through the handler. Keep the earlier data lookup for supported
+    # Core releases that still store the integration client there.
+    try:
+        from homeassistant.components.hassio.const import DATA_COMPONENT
+    except ImportError:
+        DATA_COMPONENT = None
+
+    supervisor = hass.data.get(DATA_COMPONENT) if DATA_COMPONENT is not None else None
+    if supervisor is None:
+        try:
+            from homeassistant.components.hassio.handler import (
+                get_supervisor_passthrough_client,
+            )
+        except ImportError:
+            return _error(
+                "Home Assistant's hassio integration is not available.",
+                code="supervisor_unavailable",
+            )
+        try:
+            supervisor = get_supervisor_passthrough_client(hass)
+        except Exception as err:
+            return _error(
+                "Unexpected Supervisor API error initializing the client",
+                code="supervisor_api_failed",
+                details=str(err),
+            )
     if supervisor is None:
         return _error(
             "Supervisor is not loaded. This tool requires Home Assistant OS or Supervised.",
